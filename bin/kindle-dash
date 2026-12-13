@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""kindle-dash - checklist dashboard for Kindle.
+
+Source: the Markdown checklist next to this tool.
+Віддає: /<токен>/dash/        e-ink сторінка для браузера Kindle, тап по рядку ставить/знімає галочку,
+                               сторінка сама оновлюється, коли файл змінили на Маку;
+        /<токен>/dash.png     той самий чекліст як PNG 1236x1648 (для fbink-«книжки»);
+        /<токен>/dash.sh      скрипт для Kindle (скриптлет), що показує dash.png через fbink.
+"""
+import argparse, datetime, io, json, os, re, secrets, socket, subprocess, sys, tarfile, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+from PIL import Image, ImageDraw, ImageFont
+
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+STATE = os.path.expanduser("~/.kindle-screen")
+MD = os.path.join(HERE, "dash", "checklist.md")
+FONT = "/System/Library/Fonts/Helvetica.ttc"
+W, H = 1236, 1648
+
+
+def lan_ip():
+    for iface in ("en0", "en1"):
+        r = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True, text=True)
+        if r.stdout.strip():
+            return r.stdout.strip()
+    return "127.0.0.1"
+
+
+def token():
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    p = os.path.join(STATE, "token")
+    try:
+        t = open(p).read().strip()
+    except FileNotFoundError:
+        t = ""
+    if len(t) != 32 or any(c not in "0123456789abcdef" for c in t):
+        t = secrets.token_hex(16)
+        fd = os.open(p, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(t + "\n")
+    os.chmod(p, 0o600)
+    return t
+
+
+class Checklist:
+    """Читає/пише markdown; версія = mtime, щоб сторінка знала, коли перемалюватись."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        if not os.path.exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "w").write("# Сьогодні\n- [ ] перший пункт\n")
+
+    def version(self):
+        try:
+            return int(os.stat(self.path).st_mtime_ns // 1_000_000)
+        except FileNotFoundError:
+            return 0
+
+    def items(self):
+        """[(kind, text, idx)] kind: h1/h2/item/done/text; idx = номер чекбокса або None."""
+        out, n = [], 0
+        for line in open(self.path, encoding="utf-8").read().splitlines():
+            m = re.match(r"^\s*[-*]\s+\[( |x|X)\]\s*(.*)$", line)
+            if m:
+                out.append(("done" if m.group(1).lower() == "x" else "item", m.group(2), n)); n += 1
+            elif line.startswith("# "):
+                out.append(("h1", line[2:].strip(), None))
+            elif line.startswith("## "):
+                out.append(("h2", line[3:].strip(), None))
+            elif line.strip():
+                out.append(("text", line.strip(), None))
+        return out
+
+    def toggle(self, idx):
+        with self.lock:
+            lines = open(self.path, encoding="utf-8").read().splitlines()
+            n = 0
+            for i, line in enumerate(lines):
+                m = re.match(r"^(\s*[-*]\s+\[)( |x|X)(\]\s*.*)$", line)
+                if not m:
+                    continue
+                if n == idx:
+                    lines[i] = m.group(1) + (" " if m.group(2).lower() == "x" else "x") + m.group(3)
+                    open(self.path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+                    return True
+                n += 1
+        return False
+
+
+def font(size, bold=False):
+    try:
+        return ImageFont.truetype(FONT, size, index=1 if bold else 0)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def wrap(draw, text, fnt, max_w):
+    words, lines, cur = text.split(), [], ""
+    for w in words:
+        t = (cur + " " + w).strip()
+        if draw.textlength(t, font=fnt) <= max_w:
+            cur = t
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def render_png(cl):
+    """Чекліст як PNG для e-ink: чорне по білому, великі кеглі, чекбокси намальовані, не гліфами."""
+    im = Image.new("L", (W, H), 255); d = ImageDraw.Draw(im)
+    now = datetime.datetime.now()
+    days = ["понеділок", "вівторок", "середа", "четвер", "пʼятниця", "субота", "неділя"]
+    d.text((60, 50), now.strftime("%d.%m"), font=font(72, True), fill=0)
+    d.text((300, 62), days[now.weekday()], font=font(44), fill=0)
+    d.text((W - 60 - d.textlength(now.strftime("%H:%M"), font=font(56)), 58), now.strftime("%H:%M"), font=font(56), fill=0)
+    d.line((60, 150, W - 60, 150), fill=0, width=3)
+    y = 180
+    for kind, text, idx in cl.items():
+        if y > H - 120:
+            d.text((60, y), "…", font=font(40), fill=0); break
+        if kind == "h1":
+            y += 10; d.text((60, y), text, font=font(52, True), fill=0); y += 78
+        elif kind == "h2":
+            y += 6; d.text((60, y), text, font=font(44, True), fill=0); y += 66
+        elif kind in ("item", "done"):
+            fnt = font(40); box = 40
+            d.rectangle((64, y + 8, 64 + box, y + 8 + box), outline=0, width=4)
+            if kind == "done":
+                d.line((72, y + 28, 82, y + 40), fill=0, width=6); d.line((82, y + 40, 100, y + 14), fill=0, width=6)
+            lines = wrap(d, text, fnt, W - 60 - 130)
+            for j, ln in enumerate(lines):
+                yy = y + j * 50
+                d.text((130, yy), ln, font=fnt, fill=0 if kind == "item" else 110)
+                if kind == "done":
+                    d.line((130, yy + 26, 130 + d.textlength(ln, font=fnt), yy + 26), fill=110, width=4)
+            y += 50 * len(lines) + 16
+        else:
+            fnt = font(36)
+            for ln in wrap(d, text, fnt, W - 120):
+                d.text((60, y), ln, font=fnt, fill=40); y += 46
+            y += 8
+    d.line((60, H - 90, W - 60, H - 90), fill=0, width=2)
+    d.text((60, H - 76), "kindle-dash · " + now.strftime("%H:%M:%S") + " · " + os.path.basename(cl.path), font=font(26), fill=90)
+    buf = io.BytesIO(); im.save(buf, "PNG", optimize=True); return buf.getvalue()
+
+
+PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Чекліст</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<style>
+html,body{margin:0;padding:0;background:#fff;color:#000;font-family:sans-serif;-webkit-user-select:none;user-select:none}
+#top{display:flex;justify-content:space-between;align-items:baseline;padding:14px 24px 8px;border-bottom:3px solid #000}
+#date{font-size:34px;font-weight:bold}#clock{font-size:28px}
+h1{font-size:28px;margin:18px 24px 6px;font-weight:bold}h2{font-size:24px;margin:14px 24px 4px;font-weight:bold}
+.row{display:flex;align-items:flex-start;padding:12px 24px;font-size:24px;line-height:32px;border-bottom:1px solid #ccc}
+.box{flex:none;width:28px;height:28px;border:3px solid #000;margin:2px 16px 0 0;position:relative}
+.done .box:after{content:"";position:absolute;left:7px;top:0px;width:9px;height:18px;border:solid #000;border-width:0 4px 4px 0;transform:rotate(45deg)}
+.done .txt{color:#666;text-decoration:line-through}
+p{margin:6px 24px;font-size:22px;color:#333}
+#foot{padding:10px 24px;font-size:16px;color:#666}
+</style></head><body><div id="top"><span id="date"></span><span id="clock"></span></div><div id="list"></div><div id="foot"></div>
+<script>
+(function(){
+  var base=location.pathname.replace(/\\/+$/,'').replace(/\\/dash$/,''),ver=0;
+  function xhr(m,u,b,cb){var x=new XMLHttpRequest();x.open(m,u,true);x.onreadystatechange=function(){if(x.readyState===4)cb(x.status,x.responseText)};x.onerror=function(){cb(0,'')};x.send(b||null);}
+  function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+  function draw(j){var h='';ver=j.version;
+    j.items.forEach(function(it){var k=it[0],t=esc(it[1]),i=it[2];
+      if(k==='h1')h+='<h1>'+t+'</h1>';else if(k==='h2')h+='<h2>'+t+'</h2>';
+      else if(k==='text')h+='<p>'+t+'</p>';
+      else h+='<div class="row '+(k==='done'?'done':'')+'" data-i="'+i+'"><div class="box"></div><div class="txt">'+t+'</div></div>';});
+    document.getElementById('list').innerHTML=h;document.getElementById('date').textContent=j.date;
+    document.getElementById('clock').textContent=j.clock;document.getElementById('foot').textContent='оновлено '+j.clock+' · тап по рядку = галочка';}
+  function load(cb){xhr('GET',base+'/dash/data',null,function(s,t){if(s===200){try{draw(JSON.parse(t));}catch(e){}}if(cb)cb();});}
+  function wait(){xhr('GET',base+'/dash/wait?v='+ver,null,function(s,t){if(s!==200){setTimeout(wait,3000);return;}load(wait);});}
+  document.getElementById('list').addEventListener('click',function(e){var r=e.target.closest?e.target.closest('.row'):null;
+    while(!r&&e.target&&e.target.parentNode){e.target=e.target.parentNode;if(e.target.className&&(''+e.target.className).indexOf('row')>=0)r=e.target;}
+    if(!r)return;xhr('POST',base+'/dash/toggle',JSON.stringify({i:parseInt(r.getAttribute('data-i'),10)}),function(){load();});});
+  load(wait);
+})();
+</script></body></html>"""
+
+KINDLE_SH = """#!/bin/sh
+# Name: Kindle Dashboard
+# Author: kindle-screen
+# DontUseFBInk
+# Показує чекліст з Mac на екрані Kindle через fbink, оновлює раз на INTERVAL секунд.
+# Вихід: будь-який дотик до екрана або 12 невдалих завантажень поспіль (Mac недоступний).
+URL="__URL__"
+INTERVAL=${INTERVAL:-180}
+FB=/mnt/us/libkh/bin/fbink; [ -x "$FB" ] || FB=$(command -v fbink)
+lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null
+DEV=$(grep -B4 -i 'touch\\|zforce\\|cyttsp\\|elan\\|parade\\|goodix' /proc/bus/input/devices 2>/dev/null | grep -o 'event[0-9]*' | head -1)
+[ -n "$DEV" ] && ( dd if=/dev/input/$DEV bs=16 count=1 of=/dev/null 2>/dev/null; touch /tmp/dash.stop ) &
+rm -f /tmp/dash.stop
+FAILS=0; N=0
+while [ ! -f /tmp/dash.stop ]; do
+  if curl -s -m 25 -o /tmp/dash.png "$URL?t=$(date +%s)"; then
+    FAILS=0; N=$((N+1))
+    if [ $((N % 5)) -eq 1 ]; then "$FB" -q -f -c -g file=/tmp/dash.png,w=1236,h=1648; else "$FB" -q -c -g file=/tmp/dash.png,w=1236,h=1648; fi
+  else
+    FAILS=$((FAILS+1)); [ $FAILS -ge 12 ] && break
+  fi
+  i=0; while [ $i -lt $INTERVAL ] && [ ! -f /tmp/dash.stop ]; do sleep 5; i=$((i+5)); done
+done
+lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null
+lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home 2>/dev/null
+"""
+
+
+def make_handler(cl, tok, url_png):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *a):
+            pass
+
+        def _send(self, code, body, ctype="application/json"):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(body)
+
+        def _route(self):
+            u = urlparse(self.path); parts = u.path.strip("/").split("/")
+            if not parts or parts[0] != tok:
+                self._send(404, b"not found", "text/plain"); return None, None
+            return "/".join(parts[1:]), parse_qs(u.query)
+
+        def do_GET(self):
+            route, q = self._route()
+            if route is None:
+                return
+            if route in ("dash", "dash/"):
+                self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+            elif route == "dash/data":
+                now = datetime.datetime.now()
+                days = ["пн", "вт", "ср", "чт", "пт", "сб", "нд"]
+                self._send(200, json.dumps({"version": cl.version(), "items": cl.items(),
+                                            "date": now.strftime("%d.%m ") + days[now.weekday()],
+                                            "clock": now.strftime("%H:%M")}, ensure_ascii=False).encode())
+            elif route == "dash/wait":
+                v = int(q.get("v", ["0"])[0]); end = time.time() + 25
+                while cl.version() == v and time.time() < end:
+                    time.sleep(0.5)
+                self._send(200, json.dumps({"version": cl.version()}).encode())
+            elif route == "dash.png":
+                self._send(200, render_png(cl), "image/png")
+            elif route == "dash.sh":
+                self._send(200, KINDLE_SH.replace("__URL__", url_png).encode(), "text/plain; charset=utf-8")
+            elif route == "wallpapers.tar.gz":
+                wall_dir = os.path.join(HERE, "wallpapers")
+                os.makedirs(wall_dir, exist_ok=True)
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                    for f in sorted(os.listdir(wall_dir)):
+                        if f.lower().endswith((".png", ".jpg", ".jpeg")):
+                            tar.add(os.path.join(wall_dir, f), arcname=f)
+                self._send(200, buf.getvalue(), "application/gzip")
+            elif route in ("sync-wallpapers.sh", "wallpapers/sync.sh"):
+                sync_url = f"http://{lan_ip()}:{self.server.server_address[1]}/{tok}/wallpapers.tar.gz"
+                script = f"""#!/bin/sh
+# Name: Sync Wallpapers
+# Author: kindle-screen
+# DontUseFBInk
+FB=/mnt/us/libkh/bin/fbink; [ -x "$FB" ] || FB=$(command -v fbink)
+DIR=/mnt/us/screensavers
+mkdir -p "$DIR"
+if curl -s -f "{sync_url}" | tar -xz -C "$DIR"; then
+  N=$(ls "$DIR"/*.png "$DIR"/*.jpg 2>/dev/null | wc -l)
+  [ -x "$FB" ] && "$FB" -q -m -y 25 "Синхронізовано: $N шпалер"
+  echo "OK: $N wallpapers synced"
+else
+  [ -x "$FB" ] && "$FB" -q -m -y 25 "Помилка зв'язку з Mac"
+  echo "FAIL: could not fetch wallpapers"
+fi
+"""
+                self._send(200, script.encode("utf-8"), "text/plain; charset=utf-8")
+            else:
+                self._send(404, b"not found", "text/plain")
+
+        def do_POST(self):
+            route, q = self._route()
+            if route is None:
+                return
+            n = int(self.headers.get("Content-Length", "0") or 0); body = self.rfile.read(n) if n else b""
+            if route == "dash/toggle":
+                try:
+                    i = int(json.loads(body or b"{}").get("i", -1))
+                except Exception:
+                    self._send(400, b"bad json", "text/plain"); return
+                ok = cl.toggle(i)
+                print(f"toggle {i} -> {ok}")
+                self._send(200, json.dumps({"ok": ok, "version": cl.version()}).encode())
+            else:
+                self._send(404, b"not found", "text/plain")
+    return H
+
+
+def main():
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--port", type=int, default=8091)
+    ap.add_argument("--bind", default="0.0.0.0")
+    ap.add_argument("--file", default=MD, help="markdown-чекліст")
+    ap.add_argument("--render", metavar="OUT.png", help="лише зрендерити PNG у файл і вийти")
+    args = ap.parse_args()
+    cl = Checklist(args.file)
+    if args.render:
+        open(args.render, "wb").write(render_png(cl)); print("written", args.render); return
+    tok = token(); ip = lan_ip()
+    url = f"http://{ip}:{args.port}/{tok}/"
+    server = ThreadingHTTPServer((args.bind, args.port), make_handler(cl, tok, url + "dash.png"))
+    server.daemon_threads = True
+    print(f"чекліст: {args.file}")
+    print(f"Kindle: сторінка {url}dash/   PNG {url}dash.png   скрипт {url}dash.sh")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

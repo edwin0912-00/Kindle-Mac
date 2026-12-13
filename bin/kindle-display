@@ -1,0 +1,971 @@
+#!/usr/bin/env python3
+"""kindle-display — Kindle як додатковий монітор через його браузер.
+
+Створює віртуальний дисплей (HiDPI 2x, за замовчуванням 1236x1648 = Paperwhite 5),
+захоплює його в сірий PNG і віддає сторінку, яка на Kindle довантажує ЛИШЕ змінені
+кадри (long-poll). Розмір дисплея підганяється під viewport браузера Kindle (--fit).
+"""
+import argparse, json, os, secrets, signal, socket, subprocess, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+STATE = os.path.expanduser("~/.kindle-screen")
+VD = os.path.join(HERE, "vd", "kindle_vd")
+WEB = os.path.join(HERE, "web", "index.html")
+ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+
+
+def lan_ip():
+    for iface in ("en0", "en1"):
+        r = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True, text=True)
+        if r.stdout.strip():
+            return r.stdout.strip()
+    return "127.0.0.1"
+
+
+def token():
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    p = os.path.join(STATE, "token")
+    try:
+        t = open(p).read().strip()
+    except FileNotFoundError:
+        t = ""
+    if len(t) != 32 or any(c not in "0123456789abcdef" for c in t):
+        t = secrets.token_hex(16)
+        fd = os.open(p, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(t + "\n")
+    os.chmod(p, 0o600)
+    return t
+
+
+class Display:
+    """Обгортка над kindle_vd: один процес, одна команда за раз."""
+
+    def __init__(self, args, size=None):
+        self.lock = threading.RLock()   # resize() -> _start() -> info() -> cmd(): той самий потік бере лок повторно
+        self.args = args
+        self.log = open(os.path.join(STATE, "display.log"), "a")
+        self.virtual = args.capture_display is None
+        self.size = size or (args.width, args.height)
+        self.p = None
+        self.did = 0
+        self.px = self.size
+        self._start()
+
+    def is_running(self):
+        with self.lock:
+            return self.p is not None and self.p.poll() is None
+
+    def ensure_started(self):
+        with self.lock:
+            if not self.is_running():
+                print("Display: starting kindle_vd on demand...")
+                self._start()
+                if self.args.cursor:
+                    self.cmd("CURSOR_SHOW 1")
+                else:
+                    self.cmd("CURSOR_SHOW 0")
+                return True
+            return False
+
+    def _start(self):
+        args = self.args
+        if self.virtual:
+            cmd = [VD, str(self.size[0]), str(self.size[1]), "1" if args.hidpi else "0", str(args.ppi), "Kindle"]
+        else:
+            cmd = [VD, "cap", str(args.capture_display)]
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=self.log, text=True, bufsize=1)
+        first = self._read()
+        if not (first.startswith("DISPLAY_ID") or first.startswith("CAP_READY")):
+            raise RuntimeError("kindle_vd: " + first)
+        self.did = int(first.split()[1])
+        if self.virtual:
+            self._read()  # стартовий INFO
+        self.px = self.info()
+
+    def _read(self):
+        if not self.p or not self.p.stdout:
+            raise RuntimeError("kindle_vd stdout is closed")
+        line = self.p.stdout.readline()
+        if not line:
+            raise RuntimeError("kindle_vd завершився (див. ~/.kindle-screen/display.log)")
+        return line.strip()
+
+    def cmd(self, s):
+        with self.lock:
+            if not self.is_running():
+                if s in ("APP_TO_MAC_ALL", "EXIT", "QUIT"):
+                    return "OK"
+                self.ensure_started()
+            self.p.stdin.write(s + "\n")
+            self.p.stdin.flush()
+            return self._read()
+
+    def info(self):
+        f = self.cmd("INFO").split()  # INFO did pxW pxH ptW ptH
+        self.did = int(f[1])
+        return (int(f[2]), int(f[3]))
+
+    def resize(self, w, h):
+        """Ресайз = перезапуск kindle_vd: у тому ж процесі другий дисплей не отримує режимів (macOS 26.5)."""
+        if not self.virtual:
+            return False
+        with self.lock:
+            self.close(locked=True)
+            self.size = (w, h)
+            self._start()
+        return self.px == (w, h)
+
+    def capture(self, path, rot, contrast, force, crop=(0, 0), invert=False, out=(0, 0)):
+        if not self.is_running():
+            raise RuntimeError("kindle_vd is not running")
+        r = self.cmd(f"CAP {path} {rot} {contrast} {1 if force else 0} {crop[0]} {crop[1]} {1 if invert else 0} {out[0]} {out[1]}")
+        if not r.startswith("FRAME"):
+            raise RuntimeError(r)
+        f = r.split()  # FRAME path w h hash changed ms
+        return {"w": int(f[2]), "h": int(f[3]), "hash": f[4], "changed": f[5] == "1", "ms": float(f[6])}
+
+    def close(self, locked=False):
+        def _do_close():
+            if not self.p:
+                return
+            proc = self.p
+            self.p = None
+            self.did = 0
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    try:
+                        proc.stdin.write("QUIT\n")
+                        proc.stdin.flush()
+                    except Exception:
+                        pass
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                if proc.stdout and not proc.stdout.closed:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+        if locked:
+            _do_close()
+        else:
+            with self.lock:
+                _do_close()
+
+
+class Frames:
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.seq = 0; self.png = b""; self.w = 0; self.h = 0; self.ms = 0.0; self.t = 0.0
+
+    def publish(self, png, w, h, ms):
+        with self.cv:
+            self.seq += 1; self.png = png; self.w = w; self.h = h; self.ms = ms; self.t = time.time()
+            self.cv.notify_all()
+
+    def wait(self, since, timeout):
+        with self.cv:
+            end = time.time() + timeout
+            while self.seq <= since and time.time() < end:
+                self.cv.wait(end - time.time())
+            return self.seq, self.w, self.h
+
+    def get(self):
+        with self.cv:
+            return self.seq, self.png, self.w, self.h
+
+
+class App:
+    def __init__(self, args):
+        self.args = args
+        self.tok = token()
+        self.frames = Frames()
+        self.stop = threading.Event()
+        self.force = True
+        self.rot = args.rotate if args.rotate is not None else (90 if args.landscape else 0)
+        self.stats = {"captures": 0, "published": 0, "bytes": 0, "clients": {}, "started": time.time()}
+        self.crop = (0, 0)   # обрізка кадру до viewport Kindle (у пікселях дисплея, до повороту)
+        self.out = (0, 0)    # масштабування готового кадру під viewport (режим fit=scale)
+        self.last_view = (1236, 1648, 1.0)
+        self.hello_seen = False   # поки сторінка не надіслала hello, /wait просить її зробити це (після рестарту сервера)
+        self.last_client_time = time.time()
+        self.disp = Display(args)
+        if args.cursor:
+            self.disp.cmd("CURSOR_SHOW 1")
+        else:
+            self.disp.cmd("CURSOR_SHOW 0")
+        self.html = open(WEB, "rb").read()
+        self.pending_clean_refresh = False
+        self._cascade_timers = []
+
+    def schedule_cascade(self, delays):
+        for t in self._cascade_timers:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+        self._cascade_timers = []
+
+        def _step():
+            self.force = True
+            self.pending_clean_refresh = True
+
+        for d in delays:
+            if d <= 0.05:
+                _step()
+            else:
+                t = threading.Timer(d, _step)
+                t.daemon = True
+                t.start()
+                self._cascade_timers.append(t)
+
+    def cancel_cascade(self):
+        for t in self._cascade_timers:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+        self._cascade_timers = []
+
+    def exit_and_restore_mac(self):
+        print("App: restoring all windows to Mac and closing virtual display...")
+        try:
+            if self.disp.is_running():
+                try:
+                    r = self.disp.cmd("APPS")
+                    if r.startswith("APPS "):
+                        apps_list = json.loads(r[5:])
+                        self.saved_apps = [a["name"] for a in apps_list if a.get("on_kindle") and a.get("name") not in ("Finder", "Dock")]
+                except Exception:
+                    pass
+                r = self.disp.cmd("APP_TO_MAC_ALL")
+                print(f"App: APP_TO_MAC_ALL -> {r}")
+                time.sleep(0.3)
+        except Exception as e:
+            print("App: error returning windows to Mac:", e)
+        finally:
+            self.disp.close()
+            print("App: virtual display closed, Mac returned to native screen.")
+
+    def ensure_display(self):
+        self.last_client_time = time.time()
+        if self.disp.ensure_started():
+            self.force = True
+            if getattr(self, "saved_apps", None):
+                for name in self.saved_apps:
+                    try:
+                        self.disp.cmd(f"APP_TO_KINDLE {name}")
+                    except Exception:
+                        pass
+            return True
+        return False
+
+    def watchdog_loop(self):
+        while not self.stop.is_set():
+            self.stop.wait(5.0)
+            if self.disp.is_running() and (time.time() - self.last_client_time > 3600.0):
+                print(f"Watchdog: Kindle inactive for {time.time() - self.last_client_time:.0f}s. Restoring Mac screen.")
+                self.exit_and_restore_mac()
+
+    # --- захоплення
+    def capture_loop(self):
+        path = os.path.join(STATE, "frame.png")
+        while not self.stop.is_set():
+            t0 = time.time()
+            try:
+                if not self.disp.is_running():
+                    self.stop.wait(0.5)
+                    continue
+                force = self.force; self.force = False
+                r = self.disp.capture(path, self.rot, self.args.contrast, force, self.crop, self.args.invert, self.out)
+                self.stats["captures"] += 1
+                if r["changed"]:
+                    png = open(path, "rb").read()
+                    self.frames.publish(png, r["w"], r["h"], r["ms"])
+                    self.stats["published"] += 1; self.stats["bytes"] = len(png)
+            except Exception as e:
+                print("capture:", e, file=sys.stderr); self.stop.wait(1.0)
+            dt = self.args.interval - (time.time() - t0)
+            if dt > 0:
+                self.stop.wait(dt)
+
+    # --- підгонка дисплея під viewport Kindle.
+    # Виміряно на macOS 26.5.2: HiDPI-режим usable лише коли логічний розмір >= 800x600 у будь-якій
+    # орієнтації (тобто пікселі >= 1600x1200). Тому дисплей = найменший дозволений розмір, що покриває
+    # viewport, а кадр обрізається до viewport (1:1, без масштабування).
+    MIN_LONG, MIN_SHORT = 1600, 1200
+
+    def fit(self, vw, vh, dpr):
+        self.last_view = (vw, vh, dpr)
+        fw = max(2, int(round(vw * dpr)) // 2 * 2); fh = max(2, int(round(vh * dpr)) // 2 * 2)
+        want = (fh, fw) if self.rot in (90, 270) else (fw, fh)        # розмір кадру в координатах дисплея
+        if self.args.hidpi:
+            long_is_w = want[0] >= want[1]
+            dw = max(want[0], self.MIN_LONG if long_is_w else self.MIN_SHORT)
+            dh = max(want[1], self.MIN_SHORT if long_is_w else self.MIN_LONG)
+        else:
+            dw, dh = want
+        if not (self.args.fit and self.disp.virtual):
+            return self.disp.px
+        if (dw, dh) != self.disp.px:
+            ok = self.disp.resize(dw, dh)
+            print(f"fit: viewport {vw}x{vh}@{dpr} -> display {dw}x{dh} px (ok={ok}, now {self.disp.px[0]}x{self.disp.px[1]})")
+        if self.args.fit_mode == "scale":
+            # весь дисплей видно: кадр масштабується під viewport (1236x1600 -> 1236x1432 = 0.9, текст ледь мʼякший)
+            self.crop = (0, 0); self.out = (fw, fh) if (dw, dh) != want else (0, 0)
+            if self.out != (0, 0):
+                print(f"fit: кадр масштабується {dw}x{dh} -> {fw}x{fh}")
+        else:
+            self.out = (0, 0)
+            self.crop = want if want != self.disp.px else (0, 0)
+            if self.crop != (0, 0):
+                print(f"fit: кадр обрізається до {want[0]}x{want[1]} (нижня/права смуга дисплея поза Kindle)")
+        self.force = True
+        return self.disp.px
+
+    def rotate(self, rot):
+        """Повернути кадр (0, 90, 270) без перезапуску сервера; дисплей перестворюється лише якщо міняється розмір."""
+        self.rot = rot
+        if self.last_view:
+            self.fit(*self.last_view)
+        self.force = True
+        return {"rot": self.rot, "display": self.disp.px, "out": self.out, "crop": self.crop}
+
+    # --- тач з Kindle -> CGEvent на віртуальному дисплеї
+    def touch(self, t, x, y, dx=0.0, dy=0.0):
+        g = self.args.scroll_gain * (-1.0 if getattr(self.args, "scroll_invert", False) else 1.0)
+        if self.out != (0, 0) and self.out[0] > 0 and self.out[1] > 0:
+            x = x * (self.disp.px[0] / self.out[0])
+            y = y * (self.disp.px[1] / self.out[1])
+            dx = dx * (self.disp.px[0] / self.out[0])
+            dy = dy * (self.disp.px[1] / self.out[1])
+        if t == "tap":
+            c = f"TOUCH click {x:.0f} {y:.0f} 1"
+        elif t == "dbl":
+            c = f"TOUCH click {x:.0f} {y:.0f} 2"
+        elif t in ("press", "rclick"):
+            c = f"TOUCH rclick {x:.0f} {y:.0f}"
+        elif t == "mclick":
+            c = f"TOUCH mclick {x:.0f} {y:.0f}"
+        elif t == "scroll":
+            c = f"TOUCH scroll {x:.0f} {y:.0f} {dx * g:.1f} {dy * g:.1f}"
+        elif t == "move":
+            c = f"TOUCH move {x:.0f} {y:.0f}"
+        elif t == "drag":
+            c = f"TOUCH drag {x:.0f} {y:.0f} {dx:.0f} {dy:.0f}"
+        elif t == "rclick_cur":
+            c = "TOUCH rclick_cur 0 0"
+        elif t == "click_cur":
+            c = f"TOUCH click_cur {x:.0f} 0"
+        else:
+            return "ERROR unknown touch"
+        self.stats["touches"] = self.stats.get("touches", 0) + 1
+        return self.disp.cmd(c)
+
+    # --- друк з клавіатури Kindle -> клавіатурні події на Mac
+    def type_text(self, text, key=None, enter=False):
+        import base64
+        r = "TYPED 0"
+        if text:
+            b = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            r = self.disp.cmd(f"TYPE {b}")
+        if key:
+            r = self.disp.cmd(f"KEY {key}")
+        if enter:
+            r = self.disp.cmd("KEY return")
+        self.stats["typed"] = self.stats.get("typed", 0) + len(text) + (1 if key else 0) + (1 if enter else 0)
+        return r
+
+    def url(self):
+        return f"http://{lan_ip()}:{self.args.port}/{self.tok}/"
+
+    def get_app_bar_buttons(self, page=-1):
+        apps_json = []
+        try:
+            r = self.disp.cmd("APPS")
+            if r.startswith("APPS "):
+                apps_json = json.loads(r[5:])
+        except Exception as e:
+            print("get_app_bar_buttons error:", e)
+
+        # Pin Blender to App Bar if installed
+        blender_present = any(a.get('name') == 'Blender' for a in apps_json)
+        if not blender_present and os.path.exists('/Applications/Blender.app'):
+            apps_json.insert(0, {'name': 'Blender', 'active': False, 'on_kindle': False, 'pid': 0})
+        elif blender_present:
+            blender_item = next(a for a in apps_json if a.get('name') == 'Blender')
+            apps_json.remove(blender_item)
+            apps_json.insert(0, blender_item)
+
+        total_apps = len(apps_json)
+        PAGE_SIZE = 5
+        total_pages = max(1, (total_apps + PAGE_SIZE - 1) // PAGE_SIZE)
+
+        if page is None or page < 0:
+            page = 0
+
+        if page >= total_pages:
+            page = total_pages - 1
+        if page < 0:
+            page = 0
+
+        start_idx = page * PAGE_SIZE
+        page_apps = apps_json[start_idx : start_idx + PAGE_SIZE]
+
+        btns = []
+        if total_pages > 1:
+            btns.append({
+                'id': 'prev_page',
+                'label': '<',
+                'sub': f'{page+1}/{total_pages}',
+                'active': False,
+                'type': 'nav'
+            })
+
+        for a in page_apps:
+            name = a.get('name', 'App')
+            btns.append({
+                'id': name,
+                'label': name[:10],
+                'sub': 'Kindle' if a.get('on_kindle') else 'Mac',
+                'active': bool(a.get('on_kindle')),
+                'type': 'app'
+            })
+
+        if total_pages > 1:
+            btns.append({
+                'id': 'next_page',
+                'label': '>',
+                'sub': f'{page+1}/{total_pages}',
+                'active': False,
+                'type': 'nav'
+            })
+
+        btns.append({'id': 'mac', 'label': '-> MAC', 'sub': 'Send Back', 'active': False, 'type': 'ctrl'})
+        btns.append({'id': 'next', 'label': 'NEXT', 'sub': 'Cycle', 'active': False, 'type': 'ctrl'})
+        btns.append({'id': 'close', 'label': 'CLOSE', 'sub': 'Hide', 'active': False, 'type': 'ctrl'})
+
+        w = 1236
+        margin_x = 8
+        gap = 6
+        total_w = w - 2 * margin_x
+
+        fixed_w = 0
+        num_apps = 0
+        for b in btns:
+            if b['type'] == 'nav':
+                fixed_w += 54
+            elif b['id'] in ('mac', 'next'):
+                fixed_w += 105
+            elif b['id'] == 'close':
+                fixed_w += 85
+            elif b['type'] == 'app':
+                num_apps += 1
+
+        num_gaps = len(btns) - 1
+        rem_w = total_w - fixed_w - num_gaps * gap
+        app_w = max(90, rem_w / max(1, num_apps))
+
+        cur_x = margin_x
+        for b in btns:
+            if b['type'] == 'nav':
+                bw = 54
+            elif b['id'] in ('mac', 'next'):
+                bw = 105
+            elif b['id'] == 'close':
+                bw = 85
+            else:
+                bw = app_w
+            b['x0'] = int(cur_x)
+            b['x1'] = int(cur_x + bw)
+            cur_x += bw + gap
+
+        return btns, page, total_pages
+
+    def generate_app_bar_png(self, page=-1):
+        import io
+        from PIL import Image, ImageDraw, ImageFont
+        w, h = 1236, 80
+        img = Image.new('L', (w, h), color=230)
+        draw = ImageDraw.Draw(img)
+        draw.line([(0, 0), (w, 0)], fill=70, width=3)
+
+        btns, actual_page, total_pages = self.get_app_bar_buttons(page)
+
+        f_btn = ImageFont.truetype('/System/Library/Fonts/Supplemental/Arial Bold.ttf', 16)
+        f_sub = ImageFont.truetype('/System/Library/Fonts/Supplemental/Arial.ttf', 10)
+
+        for b in btns:
+            x0, x1 = b['x0'], b['x1']
+            btn_w = x1 - x0
+            bg = 40 if b['active'] else 255
+            tx_fill = 255 if b['active'] else 0
+            sub_fill = 200 if b['active'] else 100
+            draw.rounded_rectangle([x0, 8, x1, h - 8], radius=6, fill=bg, outline=70, width=2)
+
+            bbox = draw.textbbox((0, 0), b['label'], font=f_btn)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            draw.text((x0 + (btn_w - tw) // 2, 14), b['label'], fill=tx_fill, font=f_btn)
+
+            sbox = draw.textbbox((0, 0), b['sub'], font=f_sub)
+            sw = sbox[2] - sbox[0]
+            draw.text((x0 + (btn_w - sw) // 2, 14 + th + 4), b['sub'], fill=sub_fill, font=f_sub)
+
+        buf = io.BytesIO()
+        img.save(buf, format='PNG')
+        return buf.getvalue()
+
+    def generate_app_bar_info_txt(self, page=-1):
+        btns, actual_page, total_pages = self.get_app_bar_buttons(page)
+        lines = [f"#PAGE {actual_page} {total_pages}"]
+        for b in btns:
+            lines.append(f"{b['x0']} {b['x1']} {b['id']}")
+        return "\n".join(lines) + "\n"
+
+
+class SilentThreadingHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        ex_type, ex, _ = sys.exc_info()
+        if ex_type in (BrokenPipeError, ConnectionResetError):
+            return
+        super().handle_error(request, client_address)
+
+
+def make_handler(app):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, fmt, *a):
+            pass
+
+        def _send(self, code, body, ctype="application/json"):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _route(self):
+            u = urlparse(self.path)
+            parts = u.path.strip("/").split("/")
+            if not parts or parts[0] != app.tok:
+                self._send(404, b"not found", "text/plain"); return None, None
+            return (parts[1] if len(parts) > 1 else ""), parse_qs(u.query)
+
+        def do_GET(self):
+            route, q = self._route()
+            if route is None:
+                return
+            ip = self.client_address[0]
+            app.stats["clients"][ip] = time.time()
+            app.last_client_time = time.time()
+            if route in ("frame.png", "live.png", "wait"):
+                try:
+                    app.ensure_display()
+                except Exception as e:
+                    print("ensure_display error:", e)
+            if route == "":
+                try:
+                    self._send(200, open(WEB, "rb").read(), "text/html; charset=utf-8")
+                except Exception:
+                    self._send(200, app.html, "text/html; charset=utf-8")
+            elif route == "wait":
+                since = int(q.get("seq", ["0"])[0])
+                seq, w, h = app.frames.wait(since, app.args.poll)
+                self._send(200, json.dumps({"seq": seq, "w": w, "h": h, "hello": app.hello_seen}).encode())
+            elif route in ("frame.png", "live.png"):
+                if "since" in q or "wait" in q:
+                    since = int(q.get("since", q.get("seq", ["-1"]))[0])
+                    if since >= 0:
+                        app.frames.wait(since, app.args.poll)
+                seq, png, w, h = app.frames.get()
+                if not png:
+                    self._send(503, b"no frame yet", "text/plain")
+                else:
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/png")
+                        self.send_header("Content-Length", str(len(png)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("X-Seq", str(seq))
+                        if getattr(app, "pending_clean_refresh", False):
+                            self.send_header("X-Refresh", "1")
+                            app.pending_clean_refresh = False
+                        self.end_headers()
+                        self.wfile.write(png)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+            elif route in ("refresh", "clear"):
+                app.force = True
+                app.pending_clean_refresh = True
+                app.schedule_cascade([0.06, 1.8])
+                self._send(200, json.dumps({"ok": True, "action": "refresh"}).encode(), "application/json")
+            elif route in ("ensure", "start"):
+                try:
+                    app.ensure_display()
+                except Exception as e:
+                    print("ensure_display error:", e)
+                self._send(200, json.dumps({"ok": True, "running": app.disp.is_running(), "display": app.disp.px}).encode(), "application/json")
+            elif route == "status":
+                seq, png, w, h = app.frames.get()
+                s = dict(app.stats); s.update(seq=seq, frame=[w, h], display=app.disp.px, crop=app.crop, out=app.out, rot=app.rot,
+                                              last_capture_ms=app.frames.ms, url=app.url(), running=app.disp.is_running())
+                self._send(200, json.dumps(s, default=str).encode())
+            elif route == "apps":
+                try:
+                    r = app.disp.cmd("APPS")
+                    if r.startswith("APPS "):
+                        self._send(200, r[5:].encode("utf-8"), "application/json")
+                    else:
+                        self._send(200, b"[]", "application/json")
+                except Exception as e:
+                    self._send(500, str(e).encode(), "text/plain")
+            elif route == "app_bar.png":
+                try:
+                    page = int(q.get("page", ["-1"])[0])
+                    png = app.generate_app_bar_png(page)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(png)
+                except Exception as e:
+                    self._send(500, str(e).encode(), "text/plain")
+            elif route in ("app_bar_info.txt", "app_bar_info"):
+                try:
+                    page = int(q.get("page", ["-1"])[0])
+                    txt = app.generate_app_bar_info_txt(page)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(txt.encode("utf-8"))))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(txt.encode("utf-8"))
+                except Exception as e:
+                    self._send(500, str(e).encode(), "text/plain")
+            elif route == "kindle_touch.lua":
+                p = os.path.join(HERE, "dash", "kindle_touch.lua")
+                if os.path.exists(p):
+                    with open(p, "r", encoding="utf-8") as f:
+                        template = f.read()
+                    script = (template.replace("__MAC_IP__", lan_ip())
+                              .replace("__PORT__", str(self.server.args.port))
+                              .replace("__TOKEN__", app.tok))
+                    self._send(200, script.encode("utf-8"), "text/plain; charset=utf-8")
+                else:
+                    self._send(404, b"not found", "text/plain")
+            elif route.startswith("dock_") and route.endswith(".png"):
+                p = os.path.join(HERE, "dash", route)
+                if os.path.isfile(p) and os.path.basename(p) == route:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(os.path.getsize(p)))
+                    self.end_headers()
+                    self.wfile.write(open(p, "rb").read())
+                else:
+                    self._send(404, b"not found", "text/plain")
+            elif route == "sync.sh":
+                sync_script = f"""#!/bin/sh
+URL="http://{lan_ip()}:{self.server.args.port if hasattr(self.server, 'args') else 8090}/{app.tok}"
+echo "Updating Kindle assets..."
+curl -s "$URL/kindle_touch.lua" -o /mnt/us/documents/kindle_touch.lua.new
+if [ -s /mnt/us/documents/kindle_touch.lua.new ]; then
+    mv /mnt/us/documents/kindle_touch.lua.new /mnt/us/documents/kindle_touch.lua
+    echo "kindle_touch.lua updated."
+fi
+for img in smooth_1f smooth_1f_kb smooth_2f smooth_2f_kb turbo_1f turbo_1f_kb turbo_2f turbo_2f_kb hq_1f hq_1f_kb hq_2f hq_2f_kb; do
+    curl -s "$URL/dock_${{img}}.png" -o "/mnt/us/documents/dock_${{img}}.png.new"
+    if [ -s "/mnt/us/documents/dock_${{img}}.png.new" ]; then
+        mv "/mnt/us/documents/dock_${{img}}.png.new" "/mnt/us/documents/dock_${{img}}.png"
+    fi
+done
+pkill -f kindle_touch.lua 2>/dev/null || true
+sleep 1
+/mnt/us/koreader/luajit /mnt/us/documents/kindle_touch.lua &
+echo "Done! Luajit restarted."
+"""
+                self._send(200, sync_script.encode("utf-8"), "text/x-shellscript")
+            else:
+                self._send(404, b"not found", "text/plain")
+
+        def do_POST(self):
+            route, q = self._route()
+            if route is None:
+                return
+            app.last_client_time = time.time()
+            if route == "exit":
+                app.exit_and_restore_mac()
+                self._send(200, json.dumps({"ok": True, "action": "exited_to_mac"}).encode(), "application/json")
+                return
+            if route in ("ensure", "start"):
+                try:
+                    app.ensure_display()
+                except Exception as e:
+                    print("ensure_display error in POST:", e)
+                self._send(200, json.dumps({"ok": True, "running": app.disp.is_running(), "display": app.disp.px}).encode(), "application/json")
+                return
+            try:
+                app.ensure_display()
+            except Exception as e:
+                print("ensure_display error in POST:", e)
+            n = int(self.headers.get("Content-Length", "0") or 0)
+            body = self.rfile.read(n) if n else b""
+            if route == "viewport":
+                try:
+                    j = json.loads(body or b"{}")
+                    vh = int(j.get("h", 1648))
+                    vw = int(j.get("w", 1236))
+                except Exception:
+                    self._send(400, b"bad json", "text/plain"); return
+                app.current_vh = vh
+                if vh < 1648:
+                    # Visible area is less than full screen (e.g. 1540 for dock, 1460 for app bar, 1120 for keyboard, 1040 for keyboard+bar)
+                    if vh <= 1040:
+                        target_win_pt = 490
+                    elif vh <= 1120:
+                        target_win_pt = 530
+                    elif vh <= 1460:
+                        target_win_pt = 700
+                    elif vh <= 1540:
+                        target_win_pt = 740
+                    else:
+                        target_win_pt = 794
+                    actual_bottom_px = (target_win_pt + 30) * 2
+                    try:
+                        resp = app.disp.cmd(f"WIN_FIT {target_win_pt}")
+                        parts = resp.split()
+                        if len(parts) >= 3:
+                            try: actual_bottom_px = int(parts[2])
+                            except: pass
+                    except Exception as e:
+                        print("WIN_FIT error:", e)
+
+                    if actual_bottom_px > vh:
+                        # App has min height (e.g. ChatGPT, Slack at 600pt = 1200px + 60px = 1260px)
+                        # Capture entire window down to its bottom and scale to fit flush above keyboard
+                        app.crop = (actual_bottom_px, vw) if app.rot in (90, 270) else (vw, actual_bottom_px)
+                        app.out = (vh, vw) if app.rot in (90, 270) else (vw, vh)
+                        print(f"viewport: window bottom {actual_bottom_px}px > {vh}px, scaling flush: crop={app.crop}, out={app.out}")
+                    else:
+                        # 1:1 pixel crop to visible area, NO SQUASHING/SCALING (windows flush to dock/keyboard)
+                        app.crop = (vh, vw) if app.rot in (90, 270) else (vw, vh)
+                        app.out = (0, 0)
+                else:
+                    # Full screen viewport (1648 px)
+                    if app.args.fit_mode == "scale":
+                        app.out = (vw, vh)
+                        app.crop = (0, 0)
+                    else:
+                        app.crop = (0, 0)
+                        app.out = (0, 0)
+                    try:
+                        app.disp.cmd("WIN_FIT 794")
+                    except Exception as e:
+                        print("WIN_FIT error:", e)
+                app.force = True
+                if vh <= 1120:
+                    app.schedule_cascade([0.06])
+                else:
+                    app.schedule_cascade([0.06, 1.8])
+                print(f"viewport updated -> vh={vh}, crop={app.crop}, out={app.out}")
+                self._send(200, json.dumps({"ok": True, "crop": app.crop, "out": app.out}).encode()); return
+            if route in ("app", "app_switch", "apps"):
+                try:
+                    j = json.loads(body or b"{}")
+                    act = j.get("action", "")
+                    name = j.get("name", "")
+                    actual_bottom_px = 0
+                    if act == "send_to_mac":
+                        r = app.disp.cmd("APP_TO_MAC")
+                    elif act in ("send_all_to_mac", "send_to_mac_all", "all_to_mac"):
+                        r = app.disp.cmd("APP_TO_MAC_ALL")
+                    elif act == "next":
+                        r = app.disp.cmd("APP_NEXT")
+                        parts = r.split()
+                        if len(parts) >= 3:
+                            try: actual_bottom_px = int(parts[2])
+                            except: pass
+                    elif name:
+                        r = app.disp.cmd(f"APP_TO_KINDLE {name}")
+                        parts = r.split()
+                        if len(parts) >= 3:
+                            try: actual_bottom_px = int(parts[2])
+                            except: pass
+                    else:
+                        r = "ERROR missing name or action"
+
+                    vh = getattr(app, "current_vh", 1540)
+                    vw = 1236
+                    if vh < 1648 and actual_bottom_px > 0:
+                        if actual_bottom_px > vh:
+                            app.crop = (actual_bottom_px, vw) if app.rot in (90, 270) else (vw, actual_bottom_px)
+                            app.out = (vh, vw) if app.rot in (90, 270) else (vw, vh)
+                            print(f"app switch: window bottom {actual_bottom_px}px > {vh}px, scaling flush: crop={app.crop}, out={app.out}")
+                        else:
+                            app.crop = (vh, vw) if app.rot in (90, 270) else (vw, vh)
+                            app.out = (0, 0)
+                    app.force = True
+                    app.schedule_cascade([0.06, 1.8])
+                    self._send(200, json.dumps({"ok": True, "result": r}).encode(), "application/json")
+                except Exception as e:
+                    self._send(500, str(e).encode(), "text/plain")
+                return
+            if route in ("refresh", "clear"):
+                app.force = True
+                app.pending_clean_refresh = True
+                app.schedule_cascade([0.06, 1.8])
+                self._send(200, json.dumps({"ok": True, "action": "refresh"}).encode(), "application/json")
+                return
+            if route == "rotate":
+                try:
+                    j = json.loads(body or b"{}"); rot = int(j.get("rot", 0))
+                    assert rot in (0, 90, 270)
+                except Exception:
+                    self._send(400, b"rot must be 0, 90 or 270", "text/plain"); return
+                print(f"rotate -> {rot}")
+                self._send(200, json.dumps(app.rotate(rot)).encode()); return
+            if route == "invert":
+                try:
+                    j = json.loads(body or b"{}")
+                    if "invert" in j:
+                        app.args.invert = bool(j["invert"])
+                    else:
+                        app.args.invert = not app.args.invert
+                except Exception:
+                    app.args.invert = not app.args.invert
+                app.force = True
+                print(f"invert toggled -> {app.args.invert}")
+                self._send(200, json.dumps({"ok": True, "invert": app.args.invert}).encode()); return
+            if route == "touch":
+                try:
+                    j = json.loads(body or b"{}")
+                    t = j.get("t"); x = float(j.get("x", 0)); y = float(j.get("y", 0))
+                except Exception:
+                    self._send(400, b"bad json", "text/plain"); return
+                if not app.args.touch:
+                    self._send(403, b"touch disabled", "text/plain"); return
+                r = app.touch(t, x, y, float(j.get("dx", 0) or 0), float(j.get("dy", 0) or 0))
+                print(f"TOUCH: {t} at ({x:.0f},{y:.0f}) dx={j.get('dx', 0)} dy={j.get('dy', 0)} -> {r}")
+                self._send(200, json.dumps({"ok": r.startswith("TOUCHED"), "r": r}).encode())
+                return
+            if route == "type":
+                try:
+                    j = json.loads(body or b"{}")
+                except Exception:
+                    self._send(400, b"bad json", "text/plain"); return
+                if not app.args.touch:
+                    self._send(403, b"touch disabled", "text/plain"); return
+                is_enter = bool(j.get("enter")) or (j.get("key") in ("enter", "return"))
+                if is_enter:
+                    app.schedule_cascade([0.06, 2.0, 5.0])
+                else:
+                    app.cancel_cascade()
+                r = app.type_text(j.get("text") or "", j.get("key"), bool(j.get("enter")))
+                self._send(200, json.dumps({"ok": r.startswith("TYPED") or r.startswith("KEYED"), "r": r}).encode())
+                return
+            if route == "hello":
+                try:
+                    j = json.loads(body or b"{}")
+                    vw, vh, dpr = int(j.get("w", 0)), int(j.get("h", 0)), float(j.get("dpr", 1) or 1)
+                except Exception:
+                    self._send(400, b"bad json", "text/plain"); return
+                ua = j.get("ua", "?"); app.hello_seen = True
+                print(f"hello from {self.client_address[0]}: viewport {vw}x{vh} dpr {dpr} UA {ua}")
+                is_desktop = ("Macintosh" in ua or "Mac OS X" in ua or "Windows NT" in ua)
+                if not is_desktop and vw and vh:
+                    px = app.fit(vw, vh, dpr)
+                else:
+                    px = app.disp.px
+                try:
+                    r = app.disp.cmd("APPS")
+                    if r.startswith("APPS "):
+                        apps = json.loads(r[5:])
+                        if not any(a.get("on_kindle") for a in apps):
+                            app.disp.cmd("APP_NEXT")
+                            app.force = True
+                except Exception as e:
+                    print("auto-move app error:", e)
+                self._send(200, json.dumps({"ok": True, "display": px, "crop": app.crop, "rot": app.rot}).encode())
+            else:
+                self._send(404, b"not found", "text/plain")
+    return H
+
+
+def main():
+    try:
+        sys.stdout.reconfigure(line_buffering=True); sys.stderr.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--width", type=int, default=1236, help="пікселі екрана Kindle по горизонталі (портрет)")
+    ap.add_argument("--height", type=int, default=1648, help="пікселі екрана Kindle по вертикалі (портрет)")
+    ap.add_argument("--landscape", action="store_true", help="дисплей горизонтальний, кадр повертається на 90 для портретного Kindle")
+    ap.add_argument("--rotate", type=int, choices=[0, 90, 270], default=None, help="явний поворот кадру")
+    ap.add_argument("--contrast", type=int, default=130, help="контраст у відсотках (100 = без змін)")
+    ap.add_argument("--no-touch", dest="touch", action="store_false", help="не приймати тап/свайп з Kindle")
+    ap.add_argument("--scroll-gain", type=float, default=2.2, help="множник скролу (пікселі свайпу -> пікселі скролу)")
+    ap.add_argument("--scroll-invert", action="store_true", help="змінити напрям скролу від свайпу")
+    ap.add_argument("--no-cursor", dest="cursor", action="store_false", default=True,
+                    help="не малювати курсор миші в кадрі (типово увімкнено)")
+    ap.add_argument("--invert", action="store_true", default=True,
+                    help="інвертувати (темна тема Mac -> чорне по білому на e-ink, типово увімкнено)")
+    ap.add_argument("--no-invert", dest="invert", action="store_false",
+                    help="не інвертувати (світла тема Mac)")
+    ap.add_argument("--interval", type=float, default=0.05, help="період захоплення, с (типово 0.05 = 20 FPS)")
+    ap.add_argument("--poll", type=float, default=25.0, help="таймаут long-poll, с")
+    ap.add_argument("--port", type=int, default=8090)
+    ap.add_argument("--bind", default="0.0.0.0")
+    ap.add_argument("--no-fit", dest="fit", action="store_false", help="не підганяти дисплей під viewport Kindle")
+    ap.add_argument("--fit-mode", choices=["scale", "crop"], default="crop",
+                    help="crop: 1:1 піксель-в-піксель (без мила); scale: стискати весь екран")
+    ap.add_argument("--no-hidpi", dest="hidpi", action="store_false", help="1:1 пікселі замість HiDPI 2x")
+    ap.add_argument("--ppi", type=float, default=300.0)
+    ap.add_argument("--capture-display", type=int, default=None,
+                    help="не створювати віртуальний дисплей, а дзеркалити існуючий (0 = головний)")
+    args = ap.parse_args()
+
+    app = App(args)
+    server = SilentThreadingHTTPServer((args.bind, args.port), make_handler(app))
+    server.daemon_threads = True
+    threading.Thread(target=app.capture_loop, daemon=True).start()
+    threading.Thread(target=app.watchdog_loop, daemon=True).start()
+
+    def bye(*_):
+        app.stop.set()
+        try:
+            app.exit_and_restore_mac()
+        except Exception:
+            pass
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    signal.signal(signal.SIGINT, bye); signal.signal(signal.SIGTERM, bye)
+
+    print(f"display: {'virtual' if app.disp.virtual else 'mirror'} id={app.disp.did} {app.disp.px[0]}x{app.disp.px[1]} px, rot={app.rot}")
+    print(f"Kindle: відкрий у браузері  {app.url()}")
+    print("Ctrl-C — вимкнути (віртуальний дисплей зникне)")
+    try:
+        server.serve_forever()
+    finally:
+        app.stop.set()
+        try:
+            app.exit_and_restore_mac()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()

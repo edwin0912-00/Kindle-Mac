@@ -1,0 +1,297 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Kindle Screen</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<style>
+html,body{margin:0;padding:0;background:#fff;width:100%;height:100%;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none}
+img{position:absolute;left:0;top:0;width:100vw;height:100vh;object-fit:contain;image-rendering:pixelated;visibility:hidden;pointer-events:none;transform-origin:center center}
+#s{position:absolute;left:0;bottom:0;font:14px monospace;background:#fff;color:#000;padding:2px 6px;border:1px solid #000;z-index:99}
+#ui{position:absolute;right:6px;top:6px;font:15px sans-serif;color:#000;z-index:100;white-space:nowrap}
+#ui .b{display:inline-block;padding:0 12px;height:38px;line-height:38px;border:2px solid #000;background:#fff;margin:0 0 4px 4px;vertical-align:top;font-weight:bold;font-size:15px;box-shadow:2px 2px 0 #000;border-radius:4px;cursor:pointer;-webkit-user-select:none;user-select:none}
+#ui .b-action{background:#eee;font-size:16px;border-width:3px}
+#menu{display:none;position:absolute;right:0;top:44px;text-align:right;background:#fff;border:2px solid #000;box-shadow:3px 3px 0 #000;padding:6px;z-index:102}
+#menu .b{display:block;margin:4px 0;text-align:center;box-shadow:none}
+#kbrow{display:none;position:absolute;left:0;top:48px;width:100%;background:#fff;border-bottom:2px solid #000;border-top:2px solid #000;padding:6px;box-sizing:border-box;z-index:101;white-space:nowrap;overflow-x:auto}
+#kb{width:calc(100% - 320px);height:36px;font:16px sans-serif;border:2px solid #000;padding:0 8px;box-sizing:border-box;vertical-align:top}
+#kbrow .b{display:inline-block;padding:0 10px;height:36px;line-height:36px;border:2px solid #000;background:#fff;margin:0 3px;vertical-align:top;font-weight:bold;font-size:14px;box-shadow:1px 1px 0 #000;border-radius:3px}
+</style></head>
+<body>
+<img id="a" alt=""><img id="b" alt=""><div id="s">connecting…</div>
+<div id="kbrow">
+  <input id="kb" type="text" autocomplete="off" autocapitalize="off" placeholder="текст у Mac, Enter = надіслати">
+  <span class="b" id="kbsend">Enter</span>
+  <span class="b" id="kbbs">⌫</span>
+  <span class="b" id="kbtab">Tab</span>
+  <span class="b" id="kbesc">Esc</span>
+  <span class="b" id="kbsw">⌘Tab</span>
+  <span class="b" id="kbfs">⌘^F</span>
+  <span class="b" id="kbx">✕</span>
+</div>
+<div id="ui">
+  <span class="b b-action" id="cmdtab" title="Перемкнути додаток (⌘Tab)">⌘Tab</span>
+  <span class="b b-action" id="appfs" title="Вікно на весь екран (⌘^F)">⌘^F</span>
+  <span class="b" id="kbt" title="Клавіатура">⌨ клава</span>
+  <span class="b" id="zm" title="Масштаб">1x</span>
+  <span class="b" id="centerBtn" title="Центрувати екран (panX=0, panY=0)">🎯 Центр</span>
+  <span class="b" id="rot" title="Поворот">⟳</span>
+  <span class="b" id="mbtn">⋯</span>
+  <div id="menu">
+    <span class="b" id="dragmode">режим: ✋ панорама</span>
+    <span class="b" id="fs">весь екран браузера</span>
+  </div>
+</div>
+<script>
+(function(){
+  var base=location.pathname.replace(/\/+$/,'');
+  var imgs=[document.getElementById('a'),document.getElementById('b')],cur=0,seq=0,st=document.getElementById('s');
+  var zooms=[1.0, 1.5, 2.0], zi=0;
+  var panX=0, panY=0, dragMode='pan';
+
+  function getPanLimits(){
+    var im=imgs[cur];
+    var nw=(im&&im.naturalWidth)||window.innerWidth;
+    var nh=(im&&im.naturalHeight)||window.innerHeight;
+    var W=window.innerWidth,H=window.innerHeight,z=zooms[zi];
+    var sc=Math.min(W/nw,H/nh)*z;
+    var wImg=nw*sc,hImg=nh*sc;
+    // Вільні, природні межі: безпечний margin 60px гарантує, що екран не загубиться,
+    // але будь-який куток (меню зверху, док знизу, кутки вікон) вільно витягується у центр
+    var margin=60;
+    var limX=Math.max(120,(W+wImg)/2-margin);
+    var limY=Math.max(120,(H+hImg)/2-margin);
+    return {minX:-limX,maxX:limX,minY:-limY,maxY:limY};
+  }
+
+  function clampPan(x,y){
+    var lim=getPanLimits();
+    var cx=Math.max(lim.minX,Math.min(lim.maxX,x));
+    var cy=Math.max(lim.minY,Math.min(lim.maxY,y));
+    return [cx,cy];
+  }
+  window.clampPan=clampPan;
+
+  function elasticPan(x,y){
+    var lim=getPanLimits();
+    function resist(val,min,max){
+      if(val<min)return min-Math.pow(min-val,0.75);
+      if(val>max)return max+Math.pow(val-max,0.75);
+      return val;
+    }
+    return [resist(x,lim.minX,lim.maxX),resist(y,lim.minY,lim.maxY)];
+  }
+
+  function updateTransform(rx,ry){
+    var z=zooms[zi];
+    var px=(rx!==undefined)?rx:panX;
+    var py=(ry!==undefined)?ry:panY;
+    var t=(px===0&&py===0&&z===1.0)?'none':'translate('+Math.round(px)+'px,'+Math.round(py)+'px) scale('+z+')';
+    imgs[0].style.transform=t;
+    imgs[1].style.transform=t;
+  }
+
+  function centerPan(){
+    panX=0;panY=0;
+    updateTransform();
+    st.textContent='🎯 pan: 0, 0';
+    setTimeout(function(){if(st.textContent==='🎯 pan: 0, 0')st.textContent='';},600);
+  }
+  window.centerPan=centerPan;
+
+  function xhr(m,u,body,cb){var x=new XMLHttpRequest();x.open(m,u,true);
+    x.onreadystatechange=function(){if(x.readyState===4)cb(x.status,x.responseText)};
+    x.onerror=function(){cb(0,'')};x.send(body||null);}
+  function hello(){xhr('POST',base+'/hello',JSON.stringify({w:window.innerWidth,h:window.innerHeight,
+    dpr:window.devicePixelRatio||1,ua:navigator.userAgent}),function(){});}
+  function show(s,cb){var n=imgs[1-cur];
+    n.onload=function(){n.style.visibility='visible';imgs[cur].style.visibility='hidden';cur=1-cur;updateTransform();cb();};
+    n.onerror=function(){cb();};n.src=base+'/frame.png?seq='+s;}
+  var needHello=false;
+  function loop(){xhr('GET',base+'/wait?seq='+seq,null,function(status,txt){
+    if(status!==200){st.textContent='reconnect…';needHello=true;seq=0;setTimeout(loop,2000);return;}
+    if(needHello){needHello=false;hello();}
+    var j;try{j=JSON.parse(txt);}catch(e){setTimeout(loop,1500);return;}
+    if(j.hello===false)hello();
+    if(j.seq>seq){seq=j.seq;show(seq,function(){st.textContent='';loop();});}else loop();});}
+
+  // --- тач з урахуванням масштабу та зсуву панорамування
+  function frameXY(cx,cy){var im=imgs[cur];var nw=(im&&im.naturalWidth)||1,nh=(im&&im.naturalHeight)||1;
+    var W=window.innerWidth,H=window.innerHeight,z=zooms[zi];
+    var sc=Math.min(W/nw,H/nh)*z;
+    var ox=(W-nw*sc)/2+panX,oy=(H-nh*sc)/2+panY;
+    var fx=Math.round((cx-ox)/sc),fy=Math.round((cy-oy)/sc);
+    return [Math.max(0,Math.min(nw-1,fx)),Math.max(0,Math.min(nh-1,fy))];}
+  function send(o){xhr('POST',base+'/touch',JSON.stringify(o),function(){});}
+  var curDot = document.createElement('div');
+  curDot.style.cssText = 'position:fixed;width:24px;height:24px;border-radius:50%;border:3px solid #000;background:rgba(255,255,255,0.75);pointer-events:none;transform:translate(-50%,-50%);z-index:9999;display:none;';
+  var innerDot = document.createElement('div');
+  innerDot.style.cssText = 'position:absolute;left:50%;top:50%;width:6px;height:6px;border-radius:50%;background:#000;transform:translate(-50%,-50%);';
+  curDot.appendChild(innerDot);
+  document.body.appendChild(curDot);
+
+  function showCursor(x, y){curDot.style.left=x+'px';curDot.style.top=y+'px';curDot.style.display='block';}
+  function hideCursor(){setTimeout(function(){curDot.style.display='none';},300);}
+
+  var t0=null,tStart=0,moved=false,last=null,acc=[0,0],lastTap=0,usingTouch=false,timer=null;
+  var isMultiTouch=false;
+
+  function down(cx,cy,multi){t0=[cx,cy];last=[cx,cy];tStart=Date.now();moved=false;acc=[0,0];
+    isMultiTouch=!!multi;
+    showCursor(cx,cy);
+    if(!timer&&(isMultiTouch||dragMode==='scroll'))timer=setInterval(flush,90);}
+
+  function move(cx,cy,multi){if(!t0)return;
+    if(multi!==undefined)isMultiTouch=!!multi;
+    var dx=cx-last[0],dy=cy-last[1];last=[cx,cy];
+    showCursor(cx,cy);
+    if(!moved&&(Math.abs(cx-t0[0])+Math.abs(cy-t0[1])>10))moved=true;
+    if(moved){
+      if(!isMultiTouch&&dragMode==='pan'){
+        panX+=dx;panY+=dy;
+        var ep=elasticPan(panX,panY);
+        updateTransform(ep[0],ep[1]);
+      }else{
+        acc[0]+=dx;acc[1]+=dy;
+      }
+    }}
+
+  function flush(){if(moved&&(acc[0]||acc[1])){var f=frameXY(t0[0],t0[1]);var im=imgs[cur];
+    var z=zooms[zi];
+    var sc=Math.min(window.innerWidth/((im&&im.naturalWidth)||1),window.innerHeight/((im&&im.naturalHeight)||1))*z||1;
+    send({t:'scroll',x:f[0],y:f[1],dx:acc[0]/sc,dy:acc[1]/sc});acc=[0,0];}}
+
+  function up(){if(!t0)return;
+    if(moved){
+      if(!isMultiTouch&&dragMode==='pan'){
+        var c=clampPan(panX,panY);
+        panX=c[0];panY=c[1];
+        updateTransform();
+      }else{
+        flush();
+      }
+    }
+    var dt=Date.now()-tStart,f=frameXY(t0[0],t0[1]);
+    hideCursor();
+    if(!moved){var now=Date.now();
+      if(dt>=600)send({t:'press',x:f[0],y:f[1]});
+      else if(now-lastTap<350){send({t:'dbl',x:f[0],y:f[1]});lastTap=0;}
+      else{send({t:'tap',x:f[0],y:f[1]});lastTap=now;}}
+    t0=null;isMultiTouch=false;if(timer){clearInterval(timer);timer=null;}}
+
+  var ui=document.getElementById('ui'),kbrow=document.getElementById('kbrow'),kb=document.getElementById('kb'),menu=document.getElementById('menu');
+  function inUi(el){while(el){if(el===ui||el===kbrow)return true;el=el.parentNode;}return false;}
+
+  document.addEventListener('touchstart',function(e){usingTouch=true;
+    if(inUi(e.target))return;e.preventDefault();
+    if(e.touches.length>=2){
+      var t1=e.touches[0],t2=e.touches[1];
+      down((t1.clientX+t2.clientX)/2,(t1.clientY+t2.clientY)/2,true);
+    }else{
+      var t=e.touches[0];
+      down(t.clientX,t.clientY,false);
+    }},{passive:false});
+
+  document.addEventListener('touchmove',function(e){if(inUi(e.target))return;
+    e.preventDefault();
+    if(e.touches.length>=2){
+      var t1=e.touches[0],t2=e.touches[1];
+      move((t1.clientX+t2.clientX)/2,(t1.clientY+t2.clientY)/2,true);
+    }else{
+      var t=e.touches[0];
+      move(t.clientX,t.clientY,false);
+    }},{passive:false});
+
+  document.addEventListener('touchend',function(e){if(inUi(e.target))return;e.preventDefault();up();},{passive:false});
+  document.addEventListener('touchcancel',function(){t0=null;isMultiTouch=false;},{passive:false});
+  document.addEventListener('mousedown',function(e){if(usingTouch||inUi(e.target))return;down(e.clientX,e.clientY,false);});
+  document.addEventListener('mousemove',function(e){if(usingTouch)return;move(e.clientX,e.clientY,false);});
+  document.addEventListener('mouseup',function(e){if(usingTouch)return;up();});
+
+  function toggleFs(){var d=document.documentElement;
+    if(document.fullscreenElement||document.webkitFullscreenElement){
+      if(document.exitFullscreen)document.exitFullscreen();else if(document.webkitExitFullscreen)document.webkitExitFullscreen();}
+    else{var p=d.requestFullscreen?d.requestFullscreen():(d.webkitRequestFullscreen?d.webkitRequestFullscreen():null);
+      if(p&&p.catch)p.catch(function(){st.textContent='повний екран недоступний у цьому браузері';});}
+    setTimeout(hello,900);}
+
+  function tapBtn(id,fn){var el=document.getElementById(id);if(!el)return;
+    var touched=false;
+    el.addEventListener('touchstart',function(e){el.style.background='#000';el.style.color='#fff';},{passive:true});
+    el.addEventListener('touchend',function(e){
+      touched=true;
+      setTimeout(function(){el.style.background='';el.style.color='';},120);
+      e.preventDefault();e.stopPropagation();fn();
+    },{passive:false});
+    el.addEventListener('touchcancel',function(){el.style.background='';el.style.color='';},{passive:true});
+    el.addEventListener('click',function(e){if(touched){touched=false;return;}fn();});}
+
+  tapBtn('cmdtab',function(){
+    st.textContent='⌘Tab…';
+    sendType({key:'cmd_tab'});
+    setTimeout(function(){st.textContent='';},1000);
+  });
+  tapBtn('appfs',function(){
+    st.textContent='⌘^F (весь екран)…';
+    sendType({key:'app_fullscreen'});
+    setTimeout(function(){st.textContent='';},1000);
+  });
+  tapBtn('kbt',function(){
+    var isShow=(kbrow.style.display==='block');
+    kbrow.style.display=isShow?'none':'block';
+    if(!isShow)setTimeout(function(){kb.focus();},60);else kb.blur();
+  });
+  tapBtn('kbx',function(){kbrow.style.display='none';kb.blur();});
+
+  function sendType(o){xhr('POST',base+'/type',JSON.stringify(o),function(st_,txt){if(st_!==200)st.textContent='помилка: '+st_;});}
+  function sendLine(){var t=kb.value;kb.value='';sendType({text:t,enter:true});}
+  tapBtn('kbsend',sendLine);
+  tapBtn('kbbs',function(){sendType({key:'backspace'});});
+  tapBtn('kbtab',function(){sendType({key:'tab'});});
+  tapBtn('kbesc',function(){sendType({key:'escape'});});
+  tapBtn('kbsw',function(){sendType({key:'cmd_tab'});});
+  tapBtn('kbfs',function(){sendType({key:'app_fullscreen'});});
+  kb.addEventListener('keydown',function(e){if(e.key==='Enter'||e.keyCode===13){e.preventDefault();sendLine();}});
+  kbrow.addEventListener('touchstart',function(e){e.stopPropagation();},{passive:true});
+  kbrow.addEventListener('touchmove',function(e){e.stopPropagation();},{passive:true});
+  kbrow.addEventListener('touchend',function(e){e.stopPropagation();},{passive:true});
+
+  var rots=[0,90,270],ri=0;
+  function doRotate(){ri=(ri+1)%3;st.textContent='повертаю…';
+    xhr('POST',base+'/rotate',JSON.stringify({rot:rots[ri]}),function(){
+      st.textContent='';
+      var c=clampPan(panX,panY);
+      panX=c[0];panY=c[1];
+      updateTransform();
+    });}
+  tapBtn('rot',function(){doRotate();});
+  tapBtn('mbtn',function(){menu.style.display=(menu.style.display==='block')?'none':'block';});
+  tapBtn('fs',function(){menu.style.display='none';toggleFs();});
+
+  var dmBtn=document.getElementById('dragmode');
+  if(dmBtn){
+    tapBtn('dragmode',function(){
+      dragMode=(dragMode==='pan')?'scroll':'pan';
+      dmBtn.textContent=(dragMode==='pan')?'режим: ✋ панорама':'режим: ↕ скрол Mac';
+      st.textContent=(dragMode==='pan')?'гортання: панорама':'гортання: скрол Mac';
+      setTimeout(function(){if(st.textContent.indexOf('гортання')!==-1)st.textContent='';},800);
+      menu.style.display='none';
+    });
+  }
+
+  // Масштабування
+  var zmBtn=document.getElementById('zm');
+  function doZoom(){zi=(zi+1)%zooms.length;var z=zooms[zi];
+    var c=clampPan(panX,panY);
+    panX=c[0];panY=c[1];
+    updateTransform();
+    zmBtn.textContent=z+'x';}
+  tapBtn('zm',function(){doZoom();});
+  tapBtn('centerBtn',function(){centerPan();});
+
+  window.addEventListener('resize',function(){
+    var c=clampPan(panX,panY);
+    panX=c[0];panY=c[1];
+    updateTransform();
+    setTimeout(hello,300);
+  });
+  hello();loop();
+})();
+</script></body></html>

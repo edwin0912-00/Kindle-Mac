@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""kindle-trackpad — Standalone Wireless Trackpad for Mac using Kindle Paperwhite.
+
+Features:
+  - Deploys and runs the low-latency Apple-like ballistic trackpad engine on Kindle;
+  - 1 finger: relative mouse cursor movement with Apple ballistic acceleration;
+  - Tap: Left Click (at current cursor);
+  - 2 fingers: Apple smooth natural scrolling & pinch-to-zoom;
+  - 2-finger tap or long press: Right Click;
+  - 3 fingers: Mission Control / Spaces switching;
+  - 4 fingers: Launchpad / Show Desktop;
+  - Hardware edge sliders for brightness & warmth.
+"""
+
+import argparse
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+DASH_DIR = os.path.join(HERE, "dash")
+VD_BIN = os.path.join(HERE, "vd", "kindle_vd")
+
+KINDLE_IP = os.environ.get("KINDLE_IP", "")
+KINDLE_PORT = int(os.environ.get("KINDLE_PORT", "2222"))
+UDP_PORT = 8092
+
+
+def get_lan_ip():
+    for iface in ("en0", "en1"):
+        r = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True, text=True)
+        if r.stdout.strip():
+            return r.stdout.strip()
+    return "127.0.0.1"
+
+
+def is_udp_port_listening(port=UDP_PORT):
+    r = subprocess.run(["netstat", "-an", "-p", "udp"], capture_output=True, text=True)
+    return f".{port}" in r.stdout or f":{port}" in r.stdout
+
+
+def ensure_mac_receiver():
+    """Ensure that the Mac is listening for incoming UDP packets on port 8092."""
+    if is_udp_port_listening(UDP_PORT):
+        print(f"✓ Mac UDP receiver is active on port {UDP_PORT}")
+        return None
+
+    # If kindle_vd is compiled, start it in capture-only mode (doesn't create a virtual display)
+    if os.path.isfile(VD_BIN) and os.access(VD_BIN, os.X_OK):
+        print(f"Starting lightweight background receiver (kindle_vd cap 0)...")
+        p = subprocess.Popen([VD_BIN, "cap", "0"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.5)
+        if is_udp_port_listening(UDP_PORT):
+            print(f"✓ Background receiver active on port {UDP_PORT}")
+            return p
+
+    # Fallback pure-python CoreGraphics receiver
+    print(f"Starting built-in Python CoreGraphics UDP receiver on port {UDP_PORT}...")
+    import threading
+    import ctypes
+
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    
+    class CGPoint(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+    cg.CGEventCreate.restype = ctypes.c_void_p
+    cg.CGEventCreate.argtypes = [ctypes.c_void_p]
+    cg.CGEventGetLocation.restype = CGPoint
+    cg.CGEventGetLocation.argtypes = [ctypes.c_void_p]
+    cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+    cg.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, CGPoint, ctypes.c_uint32]
+    cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
+    cg.CGEventCreateScrollWheelEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32]
+    cg.CGEventPost.restype = None
+    cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    cg.CFRelease.argtypes = [ctypes.c_void_p]
+    cg.CGWarpMouseCursorPosition.restype = None
+    cg.CGWarpMouseCursorPosition.argtypes = [CGPoint]
+
+    def receiver_loop():
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", UDP_PORT))
+        while True:
+            data, _ = s.recvfrom(512)
+            try:
+                line = data.decode("utf-8").strip()
+            except Exception:
+                continue
+            if not line:
+                continue
+            parts = line.split()
+            cmd = parts[0]
+            if cmd in ("rel_move", "track_move") and len(parts) >= 3:
+                dx, dy = float(parts[1]), float(parts[2])
+                ev = cg.CGEventCreate(None)
+                cur = cg.CGEventGetLocation(ev)
+                cg.CFRelease(ev)
+                next_pt = CGPoint(cur.x + dx, cur.y + dy)
+                cg.CGWarpMouseCursorPosition(next_pt)
+                m_ev = cg.CGEventCreateMouseEvent(None, 5, next_pt, 0) # 5 = kCGEventMouseMoved
+                cg.CGEventPost(0, m_ev)
+                cg.CFRelease(m_ev)
+            elif cmd in ("rel_drag", "track_drag") and len(parts) >= 3:
+                dx, dy = float(parts[1]), float(parts[2])
+                ev = cg.CGEventCreate(None)
+                cur = cg.CGEventGetLocation(ev)
+                cg.CFRelease(ev)
+                next_pt = CGPoint(cur.x + dx, cur.y + dy)
+                cg.CGWarpMouseCursorPosition(next_pt)
+                m_ev = cg.CGEventCreateMouseEvent(None, 6, next_pt, 1) # 6 = kCGEventLeftMouseDragged
+                cg.CGEventPost(0, m_ev)
+                cg.CFRelease(m_ev)
+            elif cmd == "mouse_down":
+                ev = cg.CGEventCreate(None)
+                cur = cg.CGEventGetLocation(ev)
+                cg.CFRelease(ev)
+                down = cg.CGEventCreateMouseEvent(None, 1, cur, 0)
+                cg.CGEventPost(0, down)
+                cg.CFRelease(down)
+            elif cmd == "mouse_up":
+                ev = cg.CGEventCreate(None)
+                cur = cg.CGEventGetLocation(ev)
+                cg.CFRelease(ev)
+                up = cg.CGEventCreateMouseEvent(None, 2, cur, 0)
+                cg.CGEventPost(0, up)
+                cg.CFRelease(up)
+            elif cmd in ("click_cur", "track_click"):
+                ev = cg.CGEventCreate(None)
+                cur = cg.CGEventGetLocation(ev)
+                cg.CFRelease(ev)
+                down = cg.CGEventCreateMouseEvent(None, 1, cur, 0) # 1 = LeftMouseDown
+                up = cg.CGEventCreateMouseEvent(None, 2, cur, 0)   # 2 = LeftMouseUp
+                cg.CGEventPost(0, down); cg.CGEventPost(0, up)
+                cg.CFRelease(down); cg.CFRelease(up)
+            elif cmd in ("rclick_cur", "track_rclick"):
+                ev = cg.CGEventCreate(None)
+                cur = cg.CGEventGetLocation(ev)
+                cg.CFRelease(ev)
+                down = cg.CGEventCreateMouseEvent(None, 3, cur, 1) # 3 = RightMouseDown
+                up = cg.CGEventCreateMouseEvent(None, 4, cur, 1)   # 4 = RightMouseUp
+                cg.CGEventPost(0, down); cg.CGEventPost(0, up)
+                cg.CFRelease(down); cg.CFRelease(up)
+            elif cmd == "scroll" and len(parts) >= 5:
+                sx, sy = int(float(parts[3])), int(float(parts[4]))
+                ev = cg.CGEventCreate(None)
+                cur = cg.CGEventGetLocation(ev)
+                cg.CFRelease(ev)
+                sc_ev = cg.CGEventCreateScrollWheelEvent(None, 0, 2, sy, sx)
+                cg.CGEventPost(0, sc_ev)
+                cg.CFRelease(sc_ev)
+
+    t = threading.Thread(target=receiver_loop, daemon=True)
+    t.start()
+    time.sleep(0.3)
+    return None
+
+
+def is_kindle_online(ip=KINDLE_IP, port=KINDLE_PORT):
+    try:
+        s = socket.create_connection((ip, port), timeout=1.5)
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+def deploy_and_start_kindle(ip=KINDLE_IP, port=KINDLE_PORT):
+    print(f"[*] Підключення до Kindle ({ip}:{port})...")
+    ssh_opts = [
+        "ssh", "-p", str(port),
+        "-o", "ConnectTimeout=3",
+        f"root@{ip}"
+    ]
+    scp_opts = [
+        "scp", "-O", "-P", str(port),
+        "-o", "ConnectTimeout=3"
+    ]
+
+    # 1. Make a configured copy; keep the checked-in template unchanged.
+    mac_ip = get_lan_ip()
+    lua_src = os.path.join(DASH_DIR, "kindle_trackpad.lua")
+    with open(lua_src, "r") as f:
+        lua_content = f.read()
+    lua_content = lua_content.replace("__MAC_IP__", mac_ip)
+    fd, configured_lua = tempfile.mkstemp(prefix="kindle-trackpad-", suffix=".lua")
+    with os.fdopen(fd, "w") as f:
+        f.write(lua_content)
+
+    # 2. Upload files to Kindle documents
+    files_to_upload = [
+        os.path.join(DASH_DIR, "Kindle Trackpad.sh"),
+        configured_lua,
+        os.path.join(DASH_DIR, "kindle_multitouch_sm.lua"),
+        os.path.join(DASH_DIR, "trackpad_surface.png"),
+    ]
+    for h in ("hud_0f.png", "hud_1f.png", "hud_2f.png", "hud_3f.png", "hud_4f.png"):
+        hp = os.path.join(DASH_DIR, h)
+        if os.path.isfile(hp):
+            files_to_upload.append(hp)
+
+    print(f"[*] Синхронізація файлів тачпада на Kindle...")
+    cmd = scp_opts + files_to_upload + [f"root@{ip}:/mnt/us/documents/"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    os.unlink(configured_lua)
+    if r.returncode != 0:
+        print(f"Помилка копіювання: {r.stderr}")
+        return False
+
+    # 3. Chmod & Launch
+    print(f"[*] Запуск Kindle Trackpad Engine на пристрої...")
+    launch_cmd = (
+        "chmod +x '/mnt/us/documents/Kindle Trackpad.sh'; "
+        "pkill -f kindle_trackpad 2>/dev/null || true; "
+        "nohup /bin/sh '/mnt/us/documents/Kindle Trackpad.sh' >/tmp/trackpad.log 2>&1 &"
+    )
+    subprocess.run(ssh_opts + [launch_cmd], capture_output=True)
+    return True
+
+
+def stop_kindle(ip=KINDLE_IP, port=KINDLE_PORT):
+    print("\n[*] Зупинка тачпада на Kindle та відновлення системи...")
+    ssh_opts = [
+        "ssh", "-p", str(port),
+        "-o", "ConnectTimeout=2",
+        f"root@{ip}"
+    ]
+    stop_cmd = (
+        "touch /tmp/trackpad.stop; "
+        "pkill -f kindle_trackpad 2>/dev/null || true; "
+        "pkill -f 'Kindle Trackpad' 2>/dev/null || true; "
+        "/mnt/us/libkh/bin/fbink -q -f -k 2>/dev/null; "
+        "lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null; "
+        "lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home 2>/dev/null || true"
+    )
+    subprocess.run(ssh_opts + [stop_cmd], capture_output=True)
+    print("✓ Kindle повернуто в головне меню.")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Kindle Wireless Trackpad for Mac")
+    p.add_argument("--ip", default=KINDLE_IP, help="Kindle IP address (or set KINDLE_IP)")
+    p.add_argument("--port", type=int, default=KINDLE_PORT, help=f"SSH Port (default: {KINDLE_PORT})")
+    p.add_argument("--stop", action="store_true", help="Зупинити тачпад на Kindle")
+    args = p.parse_args()
+
+    if not args.ip:
+        p.error("Set --ip or KINDLE_IP to the Kindle's current LAN address")
+
+    if args.stop:
+        stop_kindle(args.ip, args.port)
+        return
+
+    # 1. Receiver on Mac
+    vd_proc = ensure_mac_receiver()
+
+    # 2. Check Kindle online
+    if not is_kindle_online(args.ip, args.port):
+        print(f"\n[!] Kindle на {args.ip}:{args.port} не відповідає (знаходиться в режимі сну).")
+        print("    -> Будь ласка, розбудіть Kindle (натисніть кнопку живлення або відкрийте чохол).")
+        print("    -> Очікую підключення...")
+        while not is_kindle_online(args.ip, args.port):
+            time.sleep(1)
+        print("✓ Kindle в мережі!")
+
+    # 3. Deploy & Run
+    if not deploy_and_start_kindle(args.ip, args.port):
+        sys.exit("Помилка розгортання тачпада.")
+
+    print("\n" + "=" * 60)
+    print(" 🚀 KINDLE WIRELESS TRACKPAD АКТИВНО ПРАЦЮЄ!")
+    print("=" * 60)
+    print(" Керування жестами на Kindle:")
+    print("  • 1 палець:  Плавне переміщення курсору Mac")
+    print("  • Тап:        Лівий клік (Left Click)")
+    print("  • 2 пальці:  Apple Natural Scrolling (скрол вгору/вниз/вбік)")
+    print("  • 2F Тап:     Правий клік (Right Click / контекстне меню)")
+    print("  • 2F Зум:     Pinch-to-zoom (збільшення / зменшення Cmd+/Cmd-)")
+    print("  • 3 пальці:  Свайп вгору -> Mission Control, вбік -> Spaces")
+    print("  • 4 пальці:  Щипок -> Launchpad, свайп вниз -> Show Desktop")
+    print("  • Верхній край: Слайдер колірної температури (Warmth)")
+    print("  • Бокові краї:  Слайдери яскравості (Brightness)")
+    print("-" * 60)
+    print(" Натисніть Ctrl+C для виходу (Kindle автоматично повернеться додому)")
+    print("=" * 60 + "\n")
+
+    def signal_handler(sig, frame):
+        stop_kindle(args.ip, args.port)
+        if vd_proc:
+            vd_proc.terminate()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        signal_handler(None, None)
+
+
+if __name__ == "__main__":
+    main()

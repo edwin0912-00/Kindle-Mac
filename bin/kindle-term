@@ -1,0 +1,53 @@
+#!/bin/bash
+# kindle-term — термінал на Kindle: tmux-сесія, яку Kindle показує через ttyd (лише читання).
+# Вводиш на Маку (ця ж сесія tmux), Kindle дзеркалить. Kindle має бути в Wi-Fi, не в USB-режимі.
+#   kindle-term            — запустити/під'єднатись
+#   kindle-term url        — показати адресу для Kindle
+#   kindle-term stop       — зупинити ttyd (tmux-сесія лишається)
+set -u
+STATE="$HOME/.kindle-screen"; mkdir -p "$STATE"
+chmod 700 "$STATE" 2>/dev/null || true
+SESSION="${KINDLE_TMUX_SESSION:-kindle}"
+PORT="${KINDLE_TERM_PORT:-7681}"
+FONT="${KINDLE_TERM_FONT:-26}"
+PIDF="$STATE/ttyd.pid"
+TOKEN=$(cat "$STATE/token" 2>/dev/null | tr -d '[:space:]')
+case "$TOKEN" in
+  *[!0-9a-f]*|?????????????????????????????????*|"") TOKEN=$(openssl rand -hex 16); printf '%s\n' "$TOKEN" > "$STATE/token"; chmod 600 "$STATE/token" ;;
+esac
+if [ "${#TOKEN}" -ne 32 ]; then
+  TOKEN=$(openssl rand -hex 16); printf '%s\n' "$TOKEN" > "$STATE/token"; chmod 600 "$STATE/token"
+fi
+IP=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo 127.0.0.1)
+URL="http://$IP:$PORT/$TOKEN/"
+running(){ [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
+
+case "${1:-start}" in
+  url)    echo "$URL"; exit 0 ;;
+  status) running && echo "ttyd працює (pid $(cat "$PIDF")): $URL" || echo "ttyd не запущений"; exit 0 ;;
+  stop)   running && kill "$(cat "$PIDF")"; rm -f "$PIDF"; echo "ttyd зупинено"; exit 0 ;;
+  start)  ;;
+  *)      echo "usage: kindle-term [start|url|status|stop]"; exit 1 ;;
+esac
+
+command -v ttyd >/dev/null || { echo "немає ttyd: brew install ttyd"; exit 1; }
+tmux has-session -t "$SESSION" 2>/dev/null || tmux new-session -d -s "$SESSION" -x 70 -y 40
+tmux set-option -t "$SESSION" window-size smallest >/dev/null 2>&1
+
+# Палітра під e-ink: усі ANSI-кольори темні, фон білий. Читається без кольору.
+THEME='{"background":"#ffffff","foreground":"#000000","cursor":"#000000","cursorAccent":"#ffffff",
+"selectionBackground":"#000000","selectionForeground":"#ffffff",
+"black":"#000000","red":"#1a1a1a","green":"#2a2a2a","yellow":"#3a3a3a","blue":"#101010","magenta":"#2a2a2a","cyan":"#1a1a1a","white":"#6a6a6a",
+"brightBlack":"#4a4a4a","brightRed":"#1a1a1a","brightGreen":"#2a2a2a","brightYellow":"#3a3a3a","brightBlue":"#101010","brightMagenta":"#2a2a2a","brightCyan":"#1a1a1a","brightWhite":"#8a8a8a"}'
+THEME=$(echo "$THEME" | tr -d '\n')
+
+if ! running; then
+  nohup ttyd -p "$PORT" -b "/$TOKEN" \
+    -t "fontSize=$FONT" -t "theme=$THEME" -t cursorBlink=false -t disableLeaveAlert=true \
+    -t titleFixed=Kindle -t disableResizeOverlay=true -t fontFamily=Menlo,monospace \
+    tmux attach -t "$SESSION" >"$STATE/ttyd.log" 2>&1 &
+  echo $! > "$PIDF"; sleep 0.4
+  running || { echo "ttyd не стартував:"; cat "$STATE/ttyd.log"; exit 1; }
+fi
+echo "Kindle → $URL   (лише читання; вводь тут)"
+if [ -n "${TMUX:-}" ]; then exec tmux switch-client -t "$SESSION"; else exec tmux attach -t "$SESSION"; fi
