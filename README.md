@@ -104,5 +104,8 @@ Offline checks can cover script syntax, dashboard rendering, and wallpaper conve
 
 The implementation and device scripts come from the supplied Kindle Mac Screen source. The two checklist previews use a local test fixture: the GIF is a local browser capture and the PNG is a Pillow render, both made from a synthetic checklist fixture in a temporary home directory. No user media or external wallpaper is bundled.
 
-No source-code license was present in the supplied project, so this package does not claim an open-source license. See [CREDITS.md](CREDITS.md) for asset provenance and exclusions.
+See [CREDITS.md](CREDITS.md) for asset provenance and exclusions.
 
+## Authorship and rights
+
+Original project code by [Edwin Novak](https://github.com/edwin0912-00). Publication grants no additional license to reuse, modify or redistribute this work. Existing licenses, contributor rights and third-party notices remain in effect.
