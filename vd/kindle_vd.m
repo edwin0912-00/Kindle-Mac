@@ -1,5 +1,5 @@
 // kindle_vd — віртуальний дисплей під Kindle (HiDPI 2x) + захоплення кадрів у сірий PNG.
-// Основа: ~/aed-screen/virtualdisplay/aed_vd.m (приватний CGVirtualDisplay, arrange_extended).
+// Uses the private CGVirtualDisplay API (arrange_extended).
 //
 // Збірка: clang -fobjc-arc -framework Foundation -framework CoreGraphics -framework ImageIO \
 //               -o kindle_vd kindle_vd.m

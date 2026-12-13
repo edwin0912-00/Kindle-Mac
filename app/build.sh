@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a portable Kindle Screen.app bundle. No installation or replacement is performed.
+# Build a portable Kindle Screen menu-bar app bundle. No installation or replacement is performed.
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"

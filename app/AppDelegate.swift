@@ -502,7 +502,7 @@ struct KindlePopoverView: View {
                             isCopied = false
                         }
                     }) {
-                        Text(isCopied ? "Скопійовано!" : "Копіювати")
+                        Text(isCopied ? "Copied!" : "Copy")
                             .font(.system(size: 11, weight: .semibold))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)

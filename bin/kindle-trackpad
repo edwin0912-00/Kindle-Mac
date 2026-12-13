@@ -188,26 +188,26 @@ def deploy_and_start_kindle(ip=KINDLE_IP, port=KINDLE_PORT):
     with open(lua_src, "r") as f:
         lua_content = f.read()
     lua_content = lua_content.replace("__MAC_IP__", mac_ip)
-    fd, configured_lua = tempfile.mkstemp(prefix="kindle-trackpad-", suffix=".lua")
-    with os.fdopen(fd, "w") as f:
-        f.write(lua_content)
+    # 2. Upload files to Kindle documents with the filename expected by the shell script.
+    with tempfile.TemporaryDirectory(prefix="kindle-trackpad-") as temp_dir:
+        configured_lua = os.path.join(temp_dir, "kindle_trackpad.lua")
+        with open(configured_lua, "w") as f:
+            f.write(lua_content)
 
-    # 2. Upload files to Kindle documents
-    files_to_upload = [
-        os.path.join(DASH_DIR, "Kindle Trackpad.sh"),
-        configured_lua,
-        os.path.join(DASH_DIR, "kindle_multitouch_sm.lua"),
-        os.path.join(DASH_DIR, "trackpad_surface.png"),
-    ]
-    for h in ("hud_0f.png", "hud_1f.png", "hud_2f.png", "hud_3f.png", "hud_4f.png"):
-        hp = os.path.join(DASH_DIR, h)
-        if os.path.isfile(hp):
-            files_to_upload.append(hp)
+        files_to_upload = [
+            os.path.join(DASH_DIR, "Kindle Trackpad.sh"),
+            configured_lua,
+            os.path.join(DASH_DIR, "kindle_multitouch_sm.lua"),
+            os.path.join(DASH_DIR, "trackpad_surface.png"),
+        ]
+        for h in ("hud_0f.png", "hud_1f.png", "hud_2f.png", "hud_3f.png", "hud_4f.png"):
+            hp = os.path.join(DASH_DIR, h)
+            if os.path.isfile(hp):
+                files_to_upload.append(hp)
 
-    print(f"[*] Синхронізація файлів тачпада на Kindle...")
-    cmd = scp_opts + files_to_upload + [f"root@{ip}:/mnt/us/documents/"]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    os.unlink(configured_lua)
+        print(f"[*] Синхронізація файлів тачпада на Kindle...")
+        cmd = scp_opts + files_to_upload + [f"root@{ip}:/mnt/us/documents/"]
+        r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         print(f"Помилка копіювання: {r.stderr}")
         return False

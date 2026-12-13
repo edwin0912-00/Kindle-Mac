@@ -30,13 +30,28 @@ sed -e "s/__MAC_IP__/$MAC_IP/g" -e "s/__PORT__/$KINDLE_DISPLAY_PORT/g" -e "s/__T
     "$DIR/dash/Kindle Native Display.sh" >"$TMP/Kindle Native Display.sh"
 sed "s/__MAC_IP__/$MAC_IP/g" "$DIR/dash/kindle_trackpad.lua" >"$TMP/kindle_trackpad.lua"
 
+KB_FILES=(
+    "$DIR/dash/kb_en_normal.png"
+    "$DIR/dash/kb_en_shift.png"
+    "$DIR/dash/kb_ua_normal.png"
+    "$DIR/dash/kb_ua_shift.png"
+)
+KB_LAYOUT="$DIR/dash/kb_layout.lua"
+for file in "${KB_FILES[@]}" "$KB_LAYOUT"; do
+    if [ ! -f "$file" ]; then
+        echo "Missing Kindle keyboard asset: $file" >&2
+        exit 1
+    fi
+done
+
 SSH=(ssh -p "$PORT" -o ConnectTimeout=4)
 SCP=(scp -O -P "$PORT" -o ConnectTimeout=4)
 "${SSH[@]}" "$KINDLE_HOST" "mkdir -p /mnt/us/documents"
 "${SCP[@]}" \
     "$TMP/kindle_touch.lua" "$TMP/Kindle Native Display.sh" "$TMP/kindle_trackpad.lua" \
     "$DIR/dash/kindle_multitouch_sm.lua" "$DIR/dash/Kindle Trackpad.sh" \
-    "$DIR/dash"/dock_*.png "$DIR/dash"/hud_*.png "$DIR/dash"/trackpad_surface.png \
+    "$DIR/dash"/dock_*.png "$DIR/dash"/hud_*.png \
+    "${KB_FILES[@]}" "$KB_LAYOUT" "$DIR/dash"/trackpad_surface.png \
     "$KINDLE_HOST:/mnt/us/documents/"
 "${SSH[@]}" "$KINDLE_HOST" \
     "chmod +x '/mnt/us/documents/Kindle Native Display.sh' '/mnt/us/documents/Kindle Trackpad.sh'; pkill -f 'Kindle Native Display' 2>/dev/null || true; nohup /bin/sh '/mnt/us/documents/Kindle Native Display.sh' </dev/null >/tmp/native_display.log 2>&1 &"

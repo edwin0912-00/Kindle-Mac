@@ -2,7 +2,7 @@
 
 Turn a Kindle Paperwhite into a quiet, grayscale companion for your Mac: a browser-based second display, optional touch controls, a read-only terminal, editable checklist, and wallpaper tools. The native menu-bar app supervises the display service and provides the main controls.
 
-This is a low-refresh e-ink companion, not a video monitor. Mac screen capture measured about 90 ms per changed frame on an M2 Max; actual Kindle refresh and browser decode add delay and cap practical updates around 1–2 frames per second.
+This is a low-refresh e-ink companion, not a video monitor. A recorded M2 Max run measured about 90 ms per changed frame; the measurement log is not included in this repository. Actual Kindle refresh and browser decode add delay and cap practical updates around 1–2 frames per second.
 
 [Build on Mac](#build-the-mac-app) · [Device setup](#command-line-tools) · [Security](#network-and-data-handling) · [Credits](CREDITS.md)
 
@@ -16,7 +16,8 @@ The first image is the SwiftUI panel with simulated connection values. The other
 
 ## What it includes
 
-- **Kindle Screen.app** — menu-bar controls for connection status, start/stop, rotation, inversion, moving windows, and resyncing Kindle scripts.
+- **Kindle Screen menu-bar app** — controls for connection status, start/stop, rotation, inversion, moving windows, and resyncing Kindle scripts. The built bundle is `app/KindleDisplay.app` and appears in macOS as Kindle Screen.
+- **Blender quick action** — the menu-bar app can move Blender to the Kindle display; the native Kindle app bar pins Blender when it is installed.
 - **kindle-display** — creates a virtual display, captures changed frames as grayscale PNG, and serves the viewer over the local network. Kindle browser taps can control pointer, scroll, and rotation.
 - **kindle-trackpad** — optional touch gestures for pointer movement, clicks, scrolling, zoom, and desktop gestures. It requires a Kindle with SSH access and the companion input script.
 - **kindle-term** — read-only terminal view on Kindle using `ttyd` and `tmux`.
@@ -33,7 +34,7 @@ The first image is the SwiftUI panel with simulated connection values. The other
 
 ## Motion and refresh
 
-The Mac checks the captured display on a configurable interval and sends a frame only when its image hash changes. In the recorded M2 Max measurement, the first capture took 173–178 ms and later captures about 90 ms. End-to-end decode and e-ink refresh latency were not measured; practical Kindle updates top out around 1–2 frames per second. This works best for reading, dashboards, and slow-changing reference content. GIFs are converted into still frames for sleep-screen rotation, not played as live animation.
+The Mac checks the captured display on a configurable interval and sends a frame only when its image hash changes. The recorded M2 Max measurement showed 173–178 ms for the first capture and about 90 ms for later captures; its log is not included in this repository. End-to-end decode and e-ink refresh latency were not measured; practical Kindle updates top out around 1–2 frames per second. This works best for reading, dashboards, and slow-changing reference content. GIFs are converted into still frames for sleep-screen rotation, not played as live animation.
 
 ## Build the Mac app
 
@@ -59,7 +60,13 @@ The scripts are also usable without the menu-bar app:
 ./bin/kindle-term
 ./bin/kindle-dash --bind 0.0.0.0 --port 8091 --file dash/checklist.md
 python3 bin/kindle-dash --file dash/checklist.md --render /tmp/checklist.png
+# Replace the sample address with the Kindle's current LAN address.
+./bin/kindle-trackpad --ip 192.0.2.10
+bash bin/deploy_kindle.sh
+# Example source path: replace it with an image you have.
 ./bin/kindle-wallpaper /path/to/your-photo.jpg
+# Offline wallpaper conversion check.
+python3 tests/test_wallpaper.py
 ```
 
 Open the URL printed by `kindle-display`, `kindle-term`, or `kindle-dash` in the Kindle browser. For local-only dashboard preview, pass `--bind 127.0.0.1`.
@@ -88,7 +95,7 @@ Checklist taps modify the selected Markdown file. Other features capture the cho
 ```text
 app/             SwiftUI/AppKit menu-bar app and portable bundle builder
 bin/             display, terminal, dashboard, wallpaper, trackpad and deployment tools
-dash/            browser client, Kindle-side scripts, generated keyboard/dock assets
+dash/            Kindle-side scripts and generated keyboard/dock assets
 vd/              native virtual-display and capture helper source
 web/             browser-based Kindle viewer
 screensaver/     optional Kindle sleep-screen scriptlet
@@ -102,7 +109,7 @@ Offline checks can cover script syntax, dashboard rendering, and wallpaper conve
 
 ## Credits and licensing
 
-The implementation and device scripts come from the supplied Kindle Mac Screen source. The two checklist previews use a local test fixture: the GIF is a local browser capture and the PNG is a Pillow render, both made from a synthetic checklist fixture in a temporary home directory. No user media or external wallpaper is bundled.
+The two checklist previews use an included synthetic fixture: the GIF is a local browser capture and the PNG is a Pillow render. No user media or external wallpaper is bundled.
 
 See [CREDITS.md](CREDITS.md) for asset provenance and exclusions.
 
